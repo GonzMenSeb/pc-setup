@@ -21,15 +21,15 @@ Needs QEMU, OVMF, mtools, socat, jq and ImageMagick. Tested on Ubuntu 22.04 with
 
 The `omarchy` / `omarchy` credentials in the script are throwaway test values for a local-only VM, on purpose. Real machines get their own credentials from a local, git-ignored file.
 
-## Planned layout
+## Layout
 
 ```
 vm/         test VM (this exists)
+iso/        OS install: unattended-install (cidata) templates and ISO handling
 ansible/    system-level setup: packages, SSH hardening, firewall, users, dev tools
-home/       chezmoi source: dotfiles, themes, hooks (root pointed to by .chezmoiroot)
 ```
 
-Flow on a new machine: stock Omarchy ISO plus a generated `cidata` drive, then `ansible-playbook` over SSH, which ends by running `chezmoi init --apply`.
+Dotfiles, themes and hooks live in a separate chezmoi repo, not here. Flow on a new machine: stock Omarchy ISO plus a generated `cidata` drive, then `ansible-playbook` over SSH, which ends by running `chezmoi init --apply` against the dotfiles repo.
 
 ## Secrets
 
