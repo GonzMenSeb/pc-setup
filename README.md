@@ -1,6 +1,6 @@
 # pc-setup
 
-My PC setup as code: install [Omarchy](https://omarchy.org) unattended, then configure everything else with Ansible and chezmoi.
+My PC setup as code: install [Omarchy](https://omarchy.org) unattended, then configure everything else with Ansible and a dotfiles repo.
 
 This repo versions the recipe, not the artifacts. ISOs and disk images never go in git. The stock Omarchy ISO is downloaded and verified (SHA-256 and GPG) by version.
 
@@ -29,7 +29,7 @@ iso/        OS install: unattended-install (cidata) templates and ISO handling
 ansible/    system-level setup: packages, SSH hardening, firewall, users, dev tools
 ```
 
-Dotfiles, themes and hooks live in a separate chezmoi repo, not here. Flow on a new machine: stock Omarchy ISO plus a generated `cidata` drive, then `ansible-playbook` over SSH, which ends by running `chezmoi init --apply` against the dotfiles repo.
+The look (themes, icons, bar, wallpaper) lives in a separate repo, [GonzMenSeb/dotfiles](https://github.com/GonzMenSeb/dotfiles), not here. Flow on a new machine: stock Omarchy ISO plus a generated `cidata` drive, then `ansible-playbook` over SSH, which applies the look from that repo.
 
 ## Secrets
 
