@@ -95,7 +95,7 @@ cmd_fetch() {
     return 0
   fi
   local remote_size
-  remote_size=$(curl -fsSIL "$ISO_URL" | awk 'tolower($1) == "content-length:" { size = $2 } END { print size + 0 }')
+  remote_size=$(curl -fsSIL "$ISO_URL" | awk 'tolower($1) == "content-length:" { size = $2 } END { printf "%.0f\n", size }')
   if [[ $(stat -c %s "$ISO" 2>/dev/null || echo 0) != "$remote_size" ]]; then
     log "Downloading $ISO_NAME"
     curl -fL --retry 5 --retry-delay 5 -C - -o "$ISO" "$ISO_URL"
