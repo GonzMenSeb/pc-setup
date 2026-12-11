@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE="$VM_DIR/state"
+
+OMARCHY_VERSION="${OMARCHY_VERSION:-4.6.1}"
+ISO_NAME="omarchy-$OMARCHY_VERSION-x86.iso"
+ISO_URL="https://iso.omarchy.org/$ISO_NAME"
+ISO="$STATE/iso/$ISO_NAME"
+SIGNING_KEY=40DFB630FF42BCFFB047046CF0134EE680CAC571
+
+MEMORY_MB="${MEMORY_MB:-8192}"
+CPUS="${CPUS:-4}"
+DISK_GB="${DISK_GB:-40}"
+SSH_PORT="${SSH_PORT:-2222}"
+
+GUEST_USER=omarchy
+GUEST_PASSWORD=omarchy
+GUEST_HOSTNAME=omarchy-vm
+TIMEZONE=America/Bogota
+KB_LAYOUT=us
+
+BASE_DISK="$STATE/base.qcow2"
+BASE_VARS="$STATE/base-vars.fd"
+WORK_DISK="$STATE/work.qcow2"
+WORK_VARS="$STATE/work-vars.fd"
+CIDATA_DIR="$STATE/cidata"
+CIDATA_IMG="$STATE/cidata.img"
+SSH_KEY="$STATE/id_ed25519"
+QMP_SOCK="$STATE/qmp.sock"
+PIDFILE="$STATE/qemu.pid"
+
+log() { printf '\033[1;35m==> %s\033[0m\n' "$*"; }
+die() { printf '\033[1;31mError: %s\033[0m\n' "$*" >&2; exit 1; }
+
+ovmf_paths() {
+  local code vars
+  for pair in /usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
+              /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd; do
+    code=${pair%%:*} vars=${pair##*:}
+    if [[ -f $code && -f $vars ]]; then
+      OVMF_CODE=$code OVMF_VARS_TEMPLATE=$vars
+      return 0
+    fi
+  done
+  die "OVMF firmware not found (Ubuntu: apt install ovmf, Arch: pacman -S edk2-ovmf)"
+}
+
+vm_running() { [[ -f $PIDFILE ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+qmp() {
+  vm_running || die "VM is not running"
+  local reply
+  reply=$({ printf '{"execute":"qmp_capabilities"}\n'; printf '%s\n' "$@"; sleep 0.5; } |
+    timeout 10 socat -t 2 - "UNIX-CONNECT:$QMP_SOCK") || die "QMP connection failed"
+  if grep -q '"error"' <<<"$reply"; then
+    die "QMP error: $(grep '"error"' <<<"$reply" | head -1)"
+  fi
+}
+
+qcode() {
+  case $1 in
+    [a-z0-9]) echo "$1" ;;
+    ' ') echo spc ;;
+    '-') echo minus ;;
+    '.') echo dot ;;
+    *) return 1 ;;
+  esac
+}
+
+type_text() {
+  local text="$1" ch code i cmds=()
+  for ((i = 0; i < ${#text}; i++)); do
+    ch=${text:i:1}
+    if [[ $ch =~ [A-Z] ]]; then
+      code=${ch,,}
+      cmds+=("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"shift\"},{\"type\":\"qcode\",\"data\":\"$code\"}]}}")
+    else
+      code=$(qcode "$ch") || die "cannot type character: $ch"
+      cmds+=("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"$code\"}]}}")
+    fi
+  done
+  cmds+=('{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}')
+  qmp "${cmds[@]}"
+}
+
+ssh_opts=(-i "$SSH_KEY" -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5)
+
+cmd_fetch() {
+  mkdir -p "$STATE/iso"
+  if [[ -f $ISO.verified ]] && [[ $(cat "$ISO.verified") == "$(stat -c '%s %Y' "$ISO" 2>/dev/null)" ]]; then
+    log "$ISO_NAME already downloaded and verified"
+    return 0
+  fi
+  local remote_size
+  remote_size=$(curl -fsSIL "$ISO_URL" | awk 'tolower($1) == "content-length:" { size = $2 } END { print size + 0 }')
+  if [[ $(stat -c %s "$ISO" 2>/dev/null || echo 0) != "$remote_size" ]]; then
+    log "Downloading $ISO_NAME"
+    curl -fL --retry 5 --retry-delay 5 -C - -o "$ISO" "$ISO_URL"
+  fi
+  curl -fsSL -o "$ISO.sha256" "$ISO_URL.sha256"
+  curl -fsSL -o "$ISO.sig" "$ISO_URL.sig"
+
+  log "Checking SHA-256"
+  if ! (cd "$STATE/iso" && sha256sum -c "$ISO_NAME.sha256"); then
+    rm -f "$ISO" "$ISO.verified"
+    die "Checksum mismatch; corrupt ISO removed, run 'fetch' again"
+  fi
+
+  log "Checking GPG signature (key $SIGNING_KEY)"
+  local gnupg="$STATE/gnupg" valid=0
+  mkdir -p -m 700 "$gnupg"
+  if GNUPGHOME=$gnupg gpg --batch --quiet --keyserver hkps://keys.openpgp.org --recv-keys "$SIGNING_KEY" &&
+      GNUPGHOME=$gnupg gpg --batch --status-fd 1 --verify "$ISO.sig" "$ISO" 2>/dev/null |
+      awk -v key="$SIGNING_KEY" '$2 == "VALIDSIG" && ($3 == key || $NF == key) { ok = 1 } END { exit !ok }'; then
+    valid=1
+  fi
+  GNUPGHOME=$gnupg gpgconf --kill all 2>/dev/null || true
+  rm -rf "$gnupg"
+  ((valid)) || die "GPG signature check failed for $ISO_NAME"
+  stat -c '%s %Y' "$ISO" >"$ISO.verified"
+  log "ISO verified"
+}
+
+build_cidata() {
+  local disk_bytes=$((DISK_GB * 1024 * 1024 * 1024))
+  local mib=$((1024 * 1024)) gib=$((1024 * 1024 * 1024))
+  local boot_start=$mib boot_size=$((2 * gib))
+  local main_start=$((boot_size + boot_start))
+  local main_size=$((disk_bytes - main_start - mib))
+  local hash password
+  hash=$(openssl passwd -6 "$GUEST_PASSWORD" | jq -R .)
+  password=$(jq -Rn --arg v "$GUEST_PASSWORD" '$v')
+
+  mkdir -p "$CIDATA_DIR"
+
+  cat >"$CIDATA_DIR/user_credentials.json" <<EOF
+{
+    "encryption_password": $password,
+    "root_enc_password": $hash,
+    "users": [
+        { "enc_password": $hash, "groups": [], "sudo": true, "username": "$GUEST_USER" }
+    ]
+}
+EOF
+
+  cat >"$CIDATA_DIR/user_configuration.json" <<EOF
+{
+    "app_config": null,
+    "archinstall-language": "English",
+    "auth_config": {},
+    "audio_config": { "audio": "pipewire" },
+    "bootloader_config": { "bootloader": "Limine", "uki": false, "removable": false },
+    "custom_commands": [],
+    "omarchy_install": {
+        "mode": "full_disk",
+        "defer_provisioning": false,
+        "target_mount": "/mnt",
+        "boot": {
+            "esp_mount": "/boot",
+            "esp_path": "/EFI/limine",
+            "efi_binary": "limine_x64.efi",
+            "enable_fallback": true
+        },
+        "storage": { "kernel": "linux-omarchy" }
+    },
+    "disk_config": {
+        "config_type": "default_layout",
+        "device_modifications": [
+            {
+                "device": "/dev/vda",
+                "partitions": [
+                    {
+                        "btrfs": [],
+                        "dev_path": null,
+                        "flags": [ "boot", "esp" ],
+                        "fs_type": "fat32",
+                        "mount_options": [],
+                        "mountpoint": "/boot",
+                        "obj_id": "ea21d3f2-82bb-49cc-ab5d-6f81ae94e18d",
+                        "size": { "sector_size": { "unit": "B", "value": 512 }, "unit": "B", "value": $boot_size },
+                        "start": { "sector_size": { "unit": "B", "value": 512 }, "unit": "B", "value": $boot_start },
+                        "status": "create",
+                        "type": "primary"
+                    },
+                    {
+                        "btrfs": [
+                            { "mountpoint": "/", "name": "@" },
+                            { "mountpoint": "/home", "name": "@home" },
+                            { "mountpoint": "/var/log", "name": "@log" },
+                            { "mountpoint": "/var/cache/pacman/pkg", "name": "@pkg" }
+                        ],
+                        "dev_path": null,
+                        "flags": [],
+                        "fs_type": "btrfs",
+                        "mount_options": [ "noatime", "compress=zstd:1" ],
+                        "mountpoint": null,
+                        "obj_id": "8c2c2b92-1070-455d-b76a-56263bab24aa",
+                        "size": { "sector_size": { "unit": "B", "value": 512 }, "unit": "B", "value": $main_size },
+                        "start": { "sector_size": { "unit": "B", "value": 512 }, "unit": "B", "value": $main_start },
+                        "status": "create",
+                        "type": "primary"
+                    }
+                ],
+                "wipe": true
+            }
+        ],
+        "disk_encryption": {
+            "encryption_type": "luks",
+            "lvm_volumes": [],
+            "iter_time": 2000,
+            "partitions": [ "8c2c2b92-1070-455d-b76a-56263bab24aa" ],
+            "encryption_password": $password
+        }
+    },
+    "hostname": "$GUEST_HOSTNAME",
+    "kernels": [ "linux-omarchy" ],
+    "network_config": { "type": "iso" },
+    "ntp": true,
+    "parallel_downloads": 8,
+    "script": null,
+    "services": [],
+    "swap": true,
+    "timezone": "$TIMEZONE",
+    "locale_config": { "kb_layout": "$KB_LAYOUT", "sys_enc": "UTF-8", "sys_lang": "en_US.UTF-8" },
+    "mirror_config": {
+        "custom_repositories": [],
+        "custom_servers": [
+            {"url": "https://mirror.omarchy.org/\$repo/os/\$arch"},
+            {"url": "https://mirror.rackspace.com/archlinux/\$repo/os/\$arch"},
+            {"url": "https://geo.mirror.pkgbuild.com/\$repo/os/\$arch"}
+        ],
+        "mirror_regions": {},
+        "optional_repositories": []
+    },
+    "packages": [ "base-devel", "git", "omarchy-keyring", "omarchy-settings", "omarchy" ],
+    "profile_config": { "gfx_driver": null, "greeter": null, "profile": {} },
+    "version": "3.0.9"
+}
+EOF
+
+  jq -e . "$CIDATA_DIR/user_credentials.json" "$CIDATA_DIR/user_configuration.json" >/dev/null
+  cp "$SSH_KEY.pub" "$CIDATA_DIR/authorized_keys"
+
+  printf 'instance-id: omarchy-vm\n' >"$CIDATA_DIR/meta-data"
+  printf '#cloud-config\nusers: []\ndisable_root: false\nssh_authorized_keys:\n  - %s\n' \
+    "$(cat "$SSH_KEY.pub")" >"$CIDATA_DIR/user-data"
+
+  truncate -s 0 "$CIDATA_IMG"
+  truncate -s 4M "$CIDATA_IMG"
+  mkfs.vfat -n CIDATA "$CIDATA_IMG" >/dev/null
+  local files=(user_configuration.json user_credentials.json authorized_keys meta-data user-data)
+  mcopy -i "$CIDATA_IMG" "${files[@]/#/$CIDATA_DIR/}" ::/
+  chmod 600 "$CIDATA_IMG" "${files[@]/#/$CIDATA_DIR/}"
+}
+
+qemu_common() {
+  QEMU_ARGS=(
+    -machine q35,accel=kvm -cpu host -smp "$CPUS" -m "$MEMORY_MB"
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+    -device virtio-vga -display gtk
+    -usb -device usb-tablet
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device virtio-net-pci,netdev=net0
+    -qmp "unix:$QMP_SOCK,server=on,wait=off"
+    -pidfile "$PIDFILE"
+  )
+}
+
+cmd_install() {
+  [[ ${1:-} == --force ]] || [[ ! -e $BASE_DISK ]] || die "$BASE_DISK exists; run 'install --force' to wipe it and reinstall"
+  vm_running && die "VM is already running"
+  [[ -f $ISO.verified ]] || die "ISO not verified; run 'fetch' first"
+  ovmf_paths
+
+  [[ -f $SSH_KEY ]] || ssh-keygen -q -t ed25519 -N '' -C omarchy-vm -f "$SSH_KEY"
+  build_cidata
+
+  local disk="$BASE_DISK.building" vars="$BASE_VARS.building"
+  local events="$STATE/qmp-events.sock" event_log="$STATE/install-events.log"
+  rm -f "$BASE_DISK" "$BASE_VARS" "$WORK_DISK" "$WORK_VARS" "$disk" "$vars" "$events" "$event_log"
+  qemu-img create -q -f qcow2 "$disk" "${DISK_GB}G"
+  cp "$OVMF_VARS_TEMPLATE" "$vars"
+  chmod u+w "$vars"
+
+  qemu_common
+  log "Installing Omarchy $OMARCHY_VERSION unattended; don't resize the window, QEMU exits when the installer reboots"
+  qemu-system-x86_64 -name omarchy-vm-install "${QEMU_ARGS[@]}" \
+    -qmp "unix:$events,server=on,wait=off" \
+    -drive "if=pflash,format=raw,file=$vars" \
+    -drive "file=$disk,format=qcow2,if=none,id=drive0" -device virtio-blk-pci,drive=drive0,bootindex=1 \
+    -drive "file=$ISO,media=cdrom,if=none,format=raw,id=cdrom0" -device ide-cd,drive=cdrom0,bootindex=2 \
+    -drive "file=$CIDATA_IMG,format=raw,if=none,id=cidata" -device usb-storage,drive=cidata \
+    -smbios type=1,serial=ds=nocloud \
+    -serial "file:$STATE/serial-install.log" \
+    -no-reboot &
+  local qemu_pid=$! status=0
+  until [[ -S $events ]]; do
+    kill -0 "$qemu_pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  { printf '{"execute":"qmp_capabilities"}\n'; while kill -0 "$qemu_pid" 2>/dev/null; do sleep 1; done; } |
+    socat - "UNIX-CONNECT:$events" >"$event_log" 2>/dev/null &
+  wait "$qemu_pid" || status=$?
+  wait || true
+
+  if ((status != 0)) || ! grep -q '"reason": *"guest-reset"' "$event_log" ||
+      ! qemu-img map -U --output=json "$disk" | grep -q '"data": true'; then
+    die "Install did not finish (QEMU exit $status, no installer reboot); partial disk left at $disk"
+  fi
+  mv "$disk" "$BASE_DISK"
+  mv "$vars" "$BASE_VARS"
+  chmod a-w "$BASE_DISK" "$BASE_VARS"
+  log "Install finished. Base image: $BASE_DISK (read-only)"
+  cmd_reset
+}
+
+cmd_reset() {
+  vm_running && die "VM is running; stop it first"
+  [[ -f $BASE_DISK ]] || die "No base image; run 'install' first"
+  rm -f "$WORK_DISK" "$WORK_VARS"
+  qemu-img create -q -f qcow2 -b "$BASE_DISK" -F qcow2 "$WORK_DISK"
+  cp "$BASE_VARS" "$WORK_VARS"
+  chmod u+w "$WORK_VARS"
+  log "Working disk reset to the fresh install"
+}
+
+cmd_run() {
+  vm_running && die "VM is already running"
+  [[ -f $WORK_DISK ]] || cmd_reset
+  ovmf_paths
+  qemu_common
+  log "Booting VM (disk passphrase: $GUEST_PASSWORD; or run '$(basename "$0") unlock')"
+  qemu-system-x86_64 -name omarchy-vm "${QEMU_ARGS[@]}" \
+    -drive "if=pflash,format=raw,file=$WORK_VARS" \
+    -drive "file=$WORK_DISK,format=qcow2,if=none,id=drive0" -device virtio-blk-pci,drive=drive0,bootindex=1 \
+    -serial "file:$STATE/serial-run.log"
+}
+
+cmd_unlock() { type_text "$GUEST_PASSWORD"; log "Passphrase sent"; }
+
+cmd_ssh() { exec ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$@"; }
+
+cmd_screenshot() {
+  local out="${1:-$STATE/screenshot.png}" ppm="$STATE/screenshot.ppm"
+  qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$ppm\"}}"
+  convert "$ppm" "$out" && rm -f "$ppm"
+  echo "$out"
+}
+
+cmd_stop() {
+  ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" true || die "VM not reachable over SSH; use 'kill' to cut the power"
+  local status=0
+  ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "echo $GUEST_PASSWORD | sudo -S -p '' systemctl poweroff" || status=$?
+  ((status == 0 || status == 255)) || die "Poweroff failed (exit $status); use 'kill' to cut the power"
+  log "Powering off"
+}
+
+cmd_kill() { qmp '{"execute":"quit"}'; log "VM powered off"; }
+
+cmd_status() {
+  vm_running && echo "VM: running (pid $(cat "$PIDFILE"))" || echo "VM: stopped"
+  [[ -f $ISO.verified ]] && echo "ISO: $ISO_NAME verified" || echo "ISO: not verified"
+  [[ -f $BASE_DISK ]] && echo "Base: $(qemu-img info -U --output=json "$BASE_DISK" | jq -r '"\(.["actual-size"] / 1073741824 | floor) GiB used of \(.["virtual-size"] / 1073741824) GiB"')" || echo "Base: none"
+  [[ -f $WORK_DISK ]] && echo "Work: $(du -h "$WORK_DISK" | cut -f1) on top of base" || echo "Work: none"
+}
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") <command>
+
+  fetch         Download and verify the Omarchy $OMARCHY_VERSION ISO
+  install       Install Omarchy unattended into a fresh base image (--force to redo)
+  run           Boot the working copy of the installed VM
+  unlock        Type the disk passphrase into the running VM
+  ssh [cmd]     SSH into the VM as $GUEST_USER (127.0.0.1:$SSH_PORT)
+  screenshot    Save the VM screen as PNG
+  stop          Power off the VM through SSH
+  kill          Cut the VM's power
+  reset         Throw away the working copy and start again from the fresh install
+  status        Show VM, ISO and disk state
+EOF
+}
+
+case ${1:-} in
+  fetch | install | run | unlock | ssh | screenshot | stop | kill | reset | status)
+    cmd=$1
+    shift
+    mkdir -p "$STATE"
+    "cmd_$cmd" "$@"
+    ;;
+  *) usage ;;
+esac
