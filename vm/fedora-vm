@@ -416,7 +416,7 @@ PROMPT_PIXELS=500
 PROMPT_FIELD_BORDER="rgb(28,106,200)"
 
 blue_pixels() {
-  convert "$1" -limit thread 1 -fuzz 12% -fill white -opaque "$PROMPT_FIELD_BORDER" -fill black +opaque white \
+  convert "$1" -limit thread 1 -fuzz 5% -fill black +opaque "$PROMPT_FIELD_BORDER" -fill white -opaque "$PROMPT_FIELD_BORDER" \
     -format '%[fx:round(mean*w*h)]\n' info: 2>/dev/null
 }
 

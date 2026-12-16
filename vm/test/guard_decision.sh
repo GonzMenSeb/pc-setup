@@ -28,9 +28,9 @@ sleep 3
 echo "12:00:03 resumed at 80 C" >>"$STATE/guard.log"
 wait "$waiter" && { echo "FAIL wait_unpaused succeeded with a failing probe"; exit 1; }
 [[ -s $calls ]] || { echo "FAIL probe never ran after resume"; exit 1; }
-prompt=/tmp/claude-1000/s/784336608249/scratchpad/b10.ppm grub=/tmp/claude-1000/s/784336608249/scratchpad/b01.ppm
-if [[ -f $prompt && -f $grub ]]; then
-  blue_pixels "$prompt" | { read -r n; ((n > PROMPT_PIXELS)) || { echo "FAIL prompt not detected ($n)"; exit 1; }; }
-  blue_pixels "$grub" | { read -r n; ((n <= PROMPT_PIXELS)) || { echo "FAIL grub mistaken for prompt ($n)"; exit 1; }; }
-fi
+frames=$(dirname "$0")/frames
+count() { blue_pixels "$frames/$1"; }
+(($(count passphrase-prompt.png) > PROMPT_PIXELS)) || { echo "FAIL prompt not detected"; exit 1; }
+(($(count plymouth-splash.png) <= PROMPT_PIXELS)) || { echo "FAIL splash mistaken for the prompt"; exit 1; }
+(($(count grub-menu.png) <= PROMPT_PIXELS)) || { echo "FAIL grub mistaken for the prompt"; exit 1; }
 echo PASS
