@@ -13,9 +13,7 @@ vm/fedora-vm fetch       # download and verify the Fedora netinstall ISO
 vm/fedora-vm install     # unattended install into a read-only base image
 vm/fedora-vm run         # boot a disposable working copy
 vm/fedora-vm unlock      # wait for the disk passphrase prompt, then type it
-vm/fedora-vm session     # wait for SSH, turn on autologin, wait for the Plasma session (types the password at the SDDM greeter when SDDM is enabled)
-vm/fedora-vm greeter     # wait for the SDDM greeter
-vm/fedora-vm login       # wait for the SDDM greeter, type the password, wait for the Plasma session
+vm/fedora-vm session     # wait for SSH, turn on autologin, wait for the Plasma session
 vm/fedora-vm ssh         # SSH in (127.0.0.1:2222, VM-only key)
 vm/fedora-vm push <dir>  # copy a folder into the guest's home, without .git
 vm/fedora-vm key tap ret # send key events: down, up or tap, one qcode each

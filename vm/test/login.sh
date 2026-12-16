@@ -27,7 +27,7 @@ PASSWORD_KEYS="f e d o r a ret "
 scenario enabled up
 cmd_login >/dev/null
 [[ $(typed) == "$PASSWORD_KEYS" ]] || fail "one round typed: $(typed)"
-grep -qxF "pgrep -x sddm-greeter-qt6" "$calls" || fail "the greeter was never looked for"
+grep -qxF "pgrep -x sddm-greeter-qt" "$calls" || fail "the greeter was never looked for by its 15-character process name"
 
 scenario enabled down up
 cmd_login >/dev/null

@@ -516,9 +516,11 @@ user_plasmashell() { guest "pgrep -u $GUEST_USER -x plasmashell" >/dev/null; }
 
 sddm_enabled() { [[ $(guest "systemctl is-enabled sddm.service" 2>/dev/null) == enabled ]]; }
 
+GREETER_COMM=sddm-greeter-qt # the kernel keeps 15 characters of a process name
+
 cmd_greeter() {
   vm_running || die "VM is not running"
-  wait_unpaused 300 guest "pgrep -x sddm-greeter-qt6" || die "No SDDM greeter after 300 s of running time"
+  wait_unpaused 300 guest "pgrep -x $GREETER_COMM" || die "No SDDM greeter after 300 s of running time"
   wait_unpaused 3 false || true
 }
 
