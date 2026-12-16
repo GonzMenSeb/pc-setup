@@ -508,7 +508,7 @@ want kwalletrc Wallet "" "First Use" false
 want powerdevilrc AC Display DimDisplayWhenIdle false
 want powerdevilrc AC Display TurnOffDisplayWhenIdle false
 want kscreenlockerrc Daemon "" Autolock false
-case $changed in *kwalletrc*) pkill -x kwalletd6 || true ;; esac
+case $changed in *kwalletrc*) pkill -x ksecretd || true ;; esac
 case $changed in *powerdevilrc*) systemctl --user restart plasma-powerdevil.service ;; esac
 case $changed in *kscreenlockerrc*) busctl --user call org.freedesktop.ScreenSaver /ScreenSaver org.kde.screensaver configure ;; esac
 kscreen-doctor --dpms on >/dev/null 2>&1 || true
