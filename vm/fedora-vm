@@ -477,6 +477,7 @@ cmd_session() {
     die "No Plasma session after 300 s of running time"
   guest "$GUEST_ENV; $(arrange_outputs_script)" || die "Could not set the outputs to $RESOLUTION in a row"
   guest "$GUEST_ENV; $(quiet_session_script)" || die "Could not quiet the session for $GUEST_USER"
+  guest_root "grep -qxF keepcache=True /etc/dnf/dnf.conf || echo keepcache=True >>/etc/dnf/dnf.conf" || die "Could not make dnf keep its package cache"
   guest "$GUEST_ENV; echo WAYLAND_DISPLAY=\$WAYLAND_DISPLAY"
 }
 
