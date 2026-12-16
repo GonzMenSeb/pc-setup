@@ -20,6 +20,8 @@ DISK_GB="${DISK_GB:-40}"
 SSH_PORT="${SSH_PORT:-2222}"
 INSTALL_TIMEOUT="${INSTALL_TIMEOUT:-2h}"
 GL="${GL:-0}"
+OUTPUTS="${OUTPUTS:-1}"
+RESOLUTION="${RESOLUTION:-1920x1080}"
 GUARD_LIMIT="${GUARD_LIMIT:-97}"
 GUARD_RESUME="${GUARD_RESUME:-87}"
 
@@ -289,8 +291,10 @@ EOF
 }
 
 qemu_common() {
-  local display=(-device virtio-vga -display gtk)
-  [[ $GL == 1 ]] && display=(-device virtio-vga-gl -display gtk,gl=on)
+  local vga=virtio-vga gpu=virtio-gpu-pci ui=gtk mode="xres=${RESOLUTION%x*},yres=${RESOLUTION#*x}" i
+  [[ $GL == 1 ]] && vga=virtio-vga-gl gpu=virtio-gpu-gl-pci ui=gtk,gl=on
+  local display=(-device "$vga,$mode" -display "$ui")
+  for ((i = 1; i < OUTPUTS; i++)); do display+=(-device "$gpu,$mode"); done
   QEMU_ARGS=(
     -machine q35,accel=kvm -cpu host -smp "$CPUS" -m "$MEMORY_MB"
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
@@ -440,7 +444,27 @@ cmd_session() {
   fi
   wait_unpaused 300 guest "$GUEST_ENV; [ -n \"\${WAYLAND_DISPLAY:-}\" ] && pgrep -u \$(id -u) -x plasmashell" ||
     die "No Plasma session after 300 s of running time"
+  guest "$GUEST_ENV; $(arrange_outputs_script)" || die "Could not set the outputs to $RESOLUTION in a row"
   guest "$GUEST_ENV; echo WAYLAND_DISPLAY=\$WAYLAND_DISPLAY"
+}
+
+arrange_outputs_script() {
+  cat <<EOF
+kscreen-doctor -j | python3 -c '
+import json, subprocess, sys
+outputs = sorted((o for o in json.load(sys.stdin)["outputs"] if o["connected"]), key=lambda o: o["name"])
+width, height = map(int, "$RESOLUTION".split("x"))
+args, x = [], 0
+for o in outputs:
+    mode = next(m for m in o["modes"] if (m["size"]["width"], m["size"]["height"]) == (width, height))
+    name, mode_id = o["name"], mode["id"]
+    if o["currentModeId"] != mode_id or o["pos"] != {"x": x, "y": 0} or not o["enabled"]:
+        args += [f"output.{name}.enable", f"output.{name}.mode.{mode_id}", f"output.{name}.position.{x},0"]
+    x += width
+if args:
+    subprocess.run(["kscreen-doctor", *args], check=True, capture_output=True)
+'
+EOF
 }
 
 cmd_push() {

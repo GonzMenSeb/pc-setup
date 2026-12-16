@@ -20,7 +20,7 @@ vm/fedora-vm shot [out]  # screenshot from inside the guest (works with GL=1)
 vm/fedora-vm reset       # back to the fresh install
 ```
 
-The VM runs with 2 CPUs (`CPUS`). While it runs, a thermal guard pauses it through QMP when the host CPU reaches 97 °C and resumes it at 87 °C (`GUARD_LIMIT`, `GUARD_RESUME`), reading `k10temp` Tctl or `coretemp` Package id 0. Pauses go to `vm/state/guard.log`, and `session` and `unlock` don't count paused time against their timeouts. `unlock` waits until the passphrase prompt is on screen; with `GL=1` it can't see the screen, so it waits 25 s instead.
+The VM runs with 2 CPUs (`CPUS`) and one 1920×1080 monitor. `OUTPUTS=3` gives it three monitors, one virtual GPU each, because QEMU 6.2 only lights a second head on the same GPU once a display window resizes it. `RESOLUTION` sets the mode, and `session` puts every monitor at that mode in a row from left to right. While it runs, a thermal guard pauses it through QMP when the host CPU reaches 97 °C and resumes it at 87 °C (`GUARD_LIMIT`, `GUARD_RESUME`), reading `k10temp` Tctl or `coretemp` Package id 0. Pauses go to `vm/state/guard.log`, and `session` and `unlock` don't count paused time against their timeouts. `unlock` waits until the passphrase prompt is on screen; with `GL=1` it can't see the screen, so it waits 25 s instead.
 
 Autologin for the test user is a VM-only convenience so tests reach a desktop after every reboot. New installs get it from the kickstart, and `session` sets it on older base images.
 
