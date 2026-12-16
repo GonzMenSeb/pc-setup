@@ -160,6 +160,16 @@ exit 10
 EOF
 }
 
+test_sudo_script() {
+  cat <<EOF
+rule='$GUEST_USER ALL=(ALL) NOPASSWD: ALL'
+file=/etc/sudoers.d/90-$GUEST_USER-test-vm
+[ "\$(cat "\$file" 2>/dev/null)" = "\$rule" ] && exit 0
+printf '%s\n' "\$rule" >"\$file"
+chmod 440 "\$file"
+EOF
+}
+
 GUEST_ENV='export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
 for s in "$XDG_RUNTIME_DIR"/wayland-[0-9]; do [ -S "$s" ] && export WAYLAND_DISPLAY=${s##*/} && break; done'
 
@@ -276,6 +286,9 @@ systemctl set-default graphical.target
 (
 $(autologin_script)
 ) || true
+(
+$(test_sudo_script)
+)
 %end
 
 %post --nochroot
@@ -439,6 +452,7 @@ cmd_session() {
   local status=0
   guest_root "$(autologin_script)" 2>/dev/null || status=$?
   ((status == 0 || status == 10)) || die "Could not set autologin (exit $status)"
+  guest_root "$(test_sudo_script)" 2>/dev/null || die "Could not allow passwordless sudo for $GUEST_USER"
   if ((status == 10)) && ! guest "pgrep -u $GUEST_USER -x plasmashell" >/dev/null; then
     guest_root "systemd-run --on-active=2 systemctl restart plasmalogin" >/dev/null 2>&1
   fi
