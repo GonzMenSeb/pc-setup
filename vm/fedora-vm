@@ -15,11 +15,13 @@ KEYRING_URL=https://fedoraproject.org/fedora.gpg
 SIGNING_KEY=4F50A6114CD5C6976A7F1179655A4B02F577861E
 
 MEMORY_MB="${MEMORY_MB:-8192}"
-CPUS="${CPUS:-4}"
+CPUS="${CPUS:-2}"
 DISK_GB="${DISK_GB:-40}"
 SSH_PORT="${SSH_PORT:-2222}"
 INSTALL_TIMEOUT="${INSTALL_TIMEOUT:-2h}"
 GL="${GL:-0}"
+GUARD_LIMIT="${GUARD_LIMIT:-97}"
+GUARD_RESUME="${GUARD_RESUME:-87}"
 
 GUEST_USER=fedora
 GUEST_PASSWORD=fedora
@@ -46,17 +48,69 @@ die() { printf '\033[1;31mError: %s\033[0m\n' "$*" >&2; exit 1; }
 ovmf_paths() {
   local code vars
   for pair in /usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
-              /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd; do
+              /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
+              /usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd; do
     code=${pair%%:*} vars=${pair##*:}
     if [[ -f $code && -f $vars ]]; then
       OVMF_CODE=$code OVMF_VARS_TEMPLATE=$vars
       return 0
     fi
   done
-  die "OVMF firmware not found (Ubuntu: apt install ovmf, Arch: pacman -S edk2-ovmf)"
+  die "OVMF firmware not found (Ubuntu: apt install ovmf, Arch: pacman -S edk2-ovmf, Fedora: dnf install edk2-ovmf)"
 }
 
 vm_running() { [[ -f $PIDFILE ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+guard_decision() {
+  local temp=$1 paused=$2 limit=$3 resume=$4
+  if ((!paused && temp >= limit)); then
+    echo pause
+  elif ((paused && temp <= resume)); then
+    echo resume
+  else
+    echo hold
+  fi
+}
+
+read_cpu_temp() {
+  local root=${HWMON_ROOT:-/sys/class/hwmon} dir label
+  for dir in "$root"/*/; do
+    [[ -r $dir/name && $(<"$dir/name") == k10temp && -r $dir/temp1_input ]] || continue
+    echo $(($(<"$dir/temp1_input") / 1000))
+    return 0
+  done
+  for dir in "$root"/*/; do
+    [[ -r $dir/name && $(<"$dir/name") == coretemp ]] || continue
+    for label in "$dir"temp*_label; do
+      [[ -r $label && $(<"$label") == "Package id 0" ]] || continue
+      echo $(($(<"${label%_label}_input") / 1000))
+      return 0
+    done
+  done
+  return 1
+}
+
+guard_log() { echo "$(date +%T) $*" >>"$STATE/guard.log"; }
+
+qmp_retry() { (qmp "{\"execute\":\"$1\"}") 2>/dev/null || { sleep 1; (qmp "{\"execute\":\"$1\"}") 2>/dev/null; }; }
+
+thermal_guard() {
+  local pid paused=0 temp
+  pid=$(cat "$PIDFILE")
+  if ! read_cpu_temp >/dev/null; then
+    guard_log "no CPU sensor, guard off"
+    return 0
+  fi
+  guard_log "guarding: pause at ${GUARD_LIMIT} C, resume at ${GUARD_RESUME} C"
+  while kill -0 "$pid" 2>/dev/null; do
+    temp=$(read_cpu_temp) || temp=0
+    case $(guard_decision "$temp" "$paused" "$GUARD_LIMIT" "$GUARD_RESUME") in
+      pause) qmp_retry stop && paused=1 && guard_log "paused at $temp C" ;;
+      resume) qmp_retry cont && paused=0 && guard_log "resumed at $temp C" ;;
+    esac
+    sleep 2
+  done
+}
 
 qmp() {
   vm_running || die "VM is not running"
@@ -300,10 +354,20 @@ cmd_run() {
   ovmf_paths
   qemu_common
   log "Booting VM (disk passphrase: $GUEST_PASSWORD; or run '$(basename "$0") unlock')"
+  rm -f "$PIDFILE"
+  : >"$STATE/guard.log"
   qemu-system-x86_64 -name fedora-vm "${QEMU_ARGS[@]}" \
     -drive "if=pflash,format=raw,file=$WORK_VARS" \
     -drive "file=$WORK_DISK,format=qcow2,if=none,id=drive0" -device virtio-blk-pci,drive=drive0,bootindex=1 \
-    -serial "file:$STATE/serial-run.log"
+    -serial "file:$STATE/serial-run.log" &
+  local qemu=$! guard status=0
+  until [[ -s $PIDFILE ]] || ! kill -0 "$qemu" 2>/dev/null; do sleep 0.2; done
+  thermal_guard &
+  guard=$!
+  wait "$qemu" || status=$?
+  kill "$guard" 2>/dev/null || true
+  wait "$guard" 2>/dev/null || true
+  return "$status"
 }
 
 cmd_unlock() { type_text "$GUEST_PASSWORD"; log "Passphrase sent"; }
@@ -350,6 +414,8 @@ Usage: $(basename "$0") <command>
   status        Show VM, ISO and disk state
 EOF
 }
+
+[[ ${1:-} == --source-only ]] && { return 0 2>/dev/null || exit 0; }
 
 case ${1:-} in
   fetch | install | run | unlock | ssh | screenshot | stop | kill | reset | status)
