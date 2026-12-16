@@ -476,6 +476,7 @@ cmd_session() {
   wait_unpaused 300 guest "$GUEST_ENV; [ -n \"\${WAYLAND_DISPLAY:-}\" ] && pgrep -u \$(id -u) -x plasmashell" ||
     die "No Plasma session after 300 s of running time"
   guest "$GUEST_ENV; $(arrange_outputs_script)" || die "Could not set the outputs to $RESOLUTION in a row"
+  guest "$GUEST_ENV; $(quiet_session_script)" || die "Could not quiet the session for $GUEST_USER"
   guest "$GUEST_ENV; echo WAYLAND_DISPLAY=\$WAYLAND_DISPLAY"
 }
 
@@ -495,6 +496,22 @@ for o in outputs:
 if args:
     subprocess.run(["kscreen-doctor", *args], check=True, capture_output=True)
 '
+EOF
+}
+
+quiet_session_script() {
+  cat <<'EOF'
+want() { [ "$(kreadconfig6 --file "$1" --group "$2" ${3:+--group "$3"} --key "$4")" = "$5" ] || { kwriteconfig6 --file "$1" --group "$2" ${3:+--group "$3"} --key "$4" "$5"; changed="$changed $1"; }; }
+changed=""
+want kwalletrc Wallet "" Enabled false
+want kwalletrc Wallet "" "First Use" false
+want powerdevilrc AC Display DimDisplayWhenIdle false
+want powerdevilrc AC Display TurnOffDisplayWhenIdle false
+want kscreenlockerrc Daemon "" Autolock false
+case $changed in *kwalletrc*) pkill -x kwalletd6 || true ;; esac
+case $changed in *powerdevilrc*) systemctl --user restart plasma-powerdevil.service ;; esac
+case $changed in *kscreenlockerrc*) busctl --user call org.freedesktop.ScreenSaver /ScreenSaver org.kde.screensaver configure ;; esac
+kscreen-doctor --dpms on >/dev/null 2>&1 || true
 EOF
 }
 
