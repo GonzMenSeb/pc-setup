@@ -543,6 +543,9 @@ for o in outputs:
     if o["currentModeId"] != mode_id or o["pos"] != {"x": x, "y": 0} or not o["enabled"]:
         args += [f"output.{name}.enable", f"output.{name}.mode.{mode_id}", f"output.{name}.position.{x},0"]
     x += width
+if outputs and outputs[0]["priority"] != 1:
+    first = outputs[0]["name"]
+    args.append(f"output.{first}.primary")
 if args:
     subprocess.run(["kscreen-doctor", *args], check=True, capture_output=True)
 '
