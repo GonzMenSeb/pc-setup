@@ -488,9 +488,16 @@ cmd_unlock() {
   log "Passphrase sent"
 }
 
-cmd_ssh() { exec ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$@"; }
+under_bash() { printf 'bash -c %q' "$*"; }
 
-guest() { ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$@"; }
+cmd_ssh() {
+  if (($# == 0)); then
+    exec ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1"
+  fi
+  exec ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$(under_bash "$@")"
+}
+
+guest() { ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$(under_bash "$@")"; }
 
 guest_root() { guest "echo $GUEST_PASSWORD | sudo -S -p '' bash -c $(printf %q "$1")"; }
 
