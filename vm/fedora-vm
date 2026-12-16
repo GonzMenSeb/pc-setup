@@ -65,7 +65,9 @@ vm_running() { [[ -f $PIDFILE ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
 
 guard_decision() {
   local temp=$1 paused=$2 limit=$3 resume=$4
-  if ((!paused && temp >= limit)); then
+  if [[ -z $temp ]]; then
+    echo hold
+  elif ((!paused && temp >= limit)); then
     echo pause
   elif ((paused && temp <= resume)); then
     echo resume
@@ -105,7 +107,7 @@ thermal_guard() {
   fi
   guard_log "guarding: pause at ${GUARD_LIMIT} C, resume at ${GUARD_RESUME} C"
   while kill -0 "$pid" 2>/dev/null; do
-    temp=$(read_cpu_temp) || temp=0
+    temp=$(read_cpu_temp) || temp=""
     case $(guard_decision "$temp" "$paused" "$GUARD_LIMIT" "$GUARD_RESUME") in
       pause) qmp_retry stop && paused=1 && guard_log "paused at $temp C" ;;
       resume) qmp_retry cont && paused=0 && guard_log "resumed at $temp C" ;;
@@ -350,7 +352,11 @@ cmd_install() {
     -device virtserialport,chardev=anaconda-log,name=org.fedoraproject.anaconda.log.0 \
     -serial "file:$serial_log" \
     -no-reboot &
-  local qemu_pid=$! status=0
+  local qemu_pid=$! status=0 guard
+  until [[ -s $PIDFILE ]] || ! kill -0 "$qemu_pid" 2>/dev/null; do sleep 0.2; done
+  : >"$STATE/guard.log"
+  thermal_guard &
+  guard=$!
   until [[ -S $events ]]; do
     kill -0 "$qemu_pid" 2>/dev/null || break
     sleep 0.2
@@ -358,6 +364,7 @@ cmd_install() {
   { printf '{"execute":"qmp_capabilities"}\n'; while kill -0 "$qemu_pid" 2>/dev/null; do sleep 1; done; } |
     socat - "UNIX-CONNECT:$events" >"$event_log" 2>/dev/null &
   wait "$qemu_pid" || status=$?
+  kill "$guard" 2>/dev/null || true
   wait || true
 
   ((status != 124)) || die "Install timed out after $INSTALL_TIMEOUT; partial disk left at $disk"
@@ -405,20 +412,26 @@ cmd_run() {
 
 vm_uses_gl() { [[ $(ps -o args= -p "$(cat "$PIDFILE")") == *virtio-vga-gl* ]]; }
 
+PROMPT_PIXELS=500
+PROMPT_FIELD_BORDER="rgb(28,106,200)"
+
+blue_pixels() {
+  convert "$1" -limit thread 1 -fuzz 12% -fill white -opaque "$PROMPT_FIELD_BORDER" -fill black +opaque white \
+    -format '%[fx:round(mean*w*h)]\n' info: 2>/dev/null
+}
+
 passphrase_prompt_visible() {
   local ppm=$STATE/probe.ppm blue
   (qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$ppm\"}}") 2>/dev/null || return 1
-  blue=$(convert "$ppm" -fx '(b>0.6 && r<0.3 && g>0.3 && g<0.6) ? 1 : 0' -format '%[fx:round(mean*w*h)]' info: 2>/dev/null)
+  blue=$(blue_pixels "$ppm")
   rm -f "$ppm"
-  ((${blue:-0} > 500))
+  ((${blue:-0} > PROMPT_PIXELS))
 }
-
-running_for_25s() { (($(ps -o etimes= -p "$(cat "$PIDFILE")") >= 25)); }
 
 cmd_unlock() {
   vm_running || die "VM is not running"
   if vm_uses_gl; then
-    wait_unpaused 300 running_for_25s || die "VM stopped before the passphrase prompt"
+    wait_unpaused 25 false || true
   else
     wait_unpaused 300 passphrase_prompt_visible || die "No disk passphrase prompt after 300 s of running time"
   fi
@@ -439,9 +452,13 @@ wait_unpaused() {
   shift
   while ((left > 0)); do
     started=$SECONDS
+    if guard_paused; then
+      sleep 2
+      continue
+    fi
     "$@" >/dev/null 2>&1 && return 0
     sleep 2
-    guard_paused || left=$((left - (SECONDS - started)))
+    left=$((left - (SECONDS - started)))
   done
   return 1
 }
