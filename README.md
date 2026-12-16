@@ -12,10 +12,17 @@ This repo versions the recipe, not the artifacts. ISOs and disk images never go 
 vm/fedora-vm fetch       # download and verify the Fedora netinstall ISO
 vm/fedora-vm install     # unattended install into a read-only base image
 vm/fedora-vm run         # boot a disposable working copy
-vm/fedora-vm unlock      # type the disk passphrase
+vm/fedora-vm unlock      # wait for the disk passphrase prompt, then type it
+vm/fedora-vm session     # wait for SSH, turn on autologin, wait for the Plasma session
 vm/fedora-vm ssh         # SSH in (127.0.0.1:2222, VM-only key)
+vm/fedora-vm push <dir>  # copy a folder into the guest's home, without .git
+vm/fedora-vm shot [out]  # screenshot from inside the guest (works with GL=1)
 vm/fedora-vm reset       # back to the fresh install
 ```
+
+The VM runs with 2 CPUs (`CPUS`). While it runs, a thermal guard pauses it through QMP when the host CPU reaches 97 °C and resumes it at 87 °C (`GUARD_LIMIT`, `GUARD_RESUME`), reading `k10temp` Tctl or `coretemp` Package id 0. Pauses go to `vm/state/guard.log`, and `session` and `unlock` don't count paused time against their timeouts. `unlock` waits until the passphrase prompt is on screen; with `GL=1` it can't see the screen, so it waits 25 s instead.
+
+Autologin for the test user is a VM-only convenience so tests reach a desktop after every reboot. New installs get it from the kickstart, and `session` sets it on older base images.
 
 The install gives Fedora's btrfs layout with root and home on LUKS2 (only `/boot` and the EFI partition stay unencrypted), Plasma Login Manager, sshd on, and Plasma Setup's first-boot wizard skipped, since the kickstart creates the user. The installer's log streams to `vm/state/anaconda-install.log`.
 

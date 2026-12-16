@@ -148,6 +148,19 @@ type_text() {
   qmp "${cmds[@]}"
 }
 
+autologin_script() {
+  cat <<EOF
+conf=/etc/plasmalogin.conf
+section() { sed -n '/^\[Autologin\]/,/^\[/p' "\$conf"; }
+section | grep -qx 'User=$GUEST_USER' && section | grep -qx 'Session=plasma' && exit 0
+sed -i '/^\[Autologin\]/,/^\[/ { s/^#\?User=.*/User=$GUEST_USER/; s/^#\?Session=.*/Session=plasma/ }' "\$conf"
+exit 10
+EOF
+}
+
+GUEST_ENV='export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+for s in "$XDG_RUNTIME_DIR"/wayland-[0-9]; do [ -S "$s" ] && export WAYLAND_DISPLAY=${s##*/} && break; done'
+
 ssh_opts=(-i "$SSH_KEY" -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
   -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5)
 
@@ -258,6 +271,9 @@ mediawriter
 rpmkeys --import /usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$FEDORA_RELEASE-x86_64
 touch /etc/plasma-setup-done
 systemctl set-default graphical.target
+(
+$(autologin_script)
+) || true
 %end
 
 %post --nochroot
@@ -370,9 +386,77 @@ cmd_run() {
   return "$status"
 }
 
-cmd_unlock() { type_text "$GUEST_PASSWORD"; log "Passphrase sent"; }
+vm_uses_gl() { [[ $(ps -o args= -p "$(cat "$PIDFILE")") == *virtio-vga-gl* ]]; }
+
+passphrase_prompt_visible() {
+  local ppm=$STATE/probe.ppm blue
+  (qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$ppm\"}}") 2>/dev/null || return 1
+  blue=$(convert "$ppm" -fx '(b>0.6 && r<0.3 && g>0.3 && g<0.6) ? 1 : 0' -format '%[fx:round(mean*w*h)]' info: 2>/dev/null)
+  rm -f "$ppm"
+  ((${blue:-0} > 500))
+}
+
+running_for_25s() { (($(ps -o etimes= -p "$(cat "$PIDFILE")") >= 25)); }
+
+cmd_unlock() {
+  vm_running || die "VM is not running"
+  if vm_uses_gl; then
+    wait_unpaused 300 running_for_25s || die "VM stopped before the passphrase prompt"
+  else
+    wait_unpaused 300 passphrase_prompt_visible || die "No disk passphrase prompt after 300 s of running time"
+  fi
+  type_text "$GUEST_PASSWORD"
+  log "Passphrase sent"
+}
 
 cmd_ssh() { exec ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$@"; }
+
+guest() { ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$@"; }
+
+guest_root() { guest "echo $GUEST_PASSWORD | sudo -S -p '' bash -c $(printf %q "$1")"; }
+
+guard_paused() { [[ $(tail -n 1 "$STATE/guard.log" 2>/dev/null) == *"paused at"* ]]; }
+
+wait_unpaused() {
+  local left=$1 started
+  shift
+  while ((left > 0)); do
+    started=$SECONDS
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 2
+    guard_paused || left=$((left - (SECONDS - started)))
+  done
+  return 1
+}
+
+cmd_session() {
+  vm_running || die "VM is not running"
+  wait_unpaused 300 guest true || die "No SSH after 300 s of running time"
+  local status=0
+  guest_root "$(autologin_script)" 2>/dev/null || status=$?
+  ((status == 0 || status == 10)) || die "Could not set autologin (exit $status)"
+  if ((status == 10)) && ! guest "pgrep -u $GUEST_USER -x plasmashell" >/dev/null; then
+    guest_root "systemd-run --on-active=2 systemctl restart plasmalogin" >/dev/null 2>&1
+  fi
+  wait_unpaused 300 guest "$GUEST_ENV; [ -n \"\${WAYLAND_DISPLAY:-}\" ] && pgrep -u \$(id -u) -x plasmashell" ||
+    die "No Plasma session after 300 s of running time"
+  guest "$GUEST_ENV; echo WAYLAND_DISPLAY=\$WAYLAND_DISPLAY"
+}
+
+cmd_push() {
+  local src=${1:?usage: push <dir> [dest]} dest
+  dest=${2:-$(basename "$(realpath "$src")")}
+  tar -C "$src" --exclude=.git --exclude=__pycache__ -cf - . |
+    guest "rm -rf ~/$(printf %q "$dest") && mkdir -p ~/$(printf %q "$dest") && tar -C ~/$(printf %q "$dest") -xf -"
+  log "Pushed $src to ~/$dest"
+}
+
+cmd_shot() {
+  local out=${1:-$STATE/shot.png}
+  guest "$GUEST_ENV; spectacle -b -n -f -o /tmp/fedora-vm-shot.png >/dev/null 2>&1 && cat /tmp/fedora-vm-shot.png && rm -f /tmp/fedora-vm-shot.png" >"$out"
+  [[ -s $out ]] || die "Screenshot failed"
+  echo "$out"
+}
 
 cmd_screenshot() {
   local out="${1:-$STATE/screenshot.png}" ppm="$STATE/screenshot.ppm"
@@ -407,7 +491,11 @@ Usage: $(basename "$0") <command>
   run           Boot the working copy of the installed VM
   unlock        Type the disk passphrase into the running VM
   ssh [cmd]     SSH into the VM as $GUEST_USER (127.0.0.1:$SSH_PORT)
-  screenshot    Save the VM screen as PNG
+  session       Wait for SSH, turn on autologin and wait for the Plasma session
+  push <dir> [dest]
+                Copy a folder into the guest's home (without .git)
+  shot [out]    Screenshot from inside the guest (works with GL=1)
+  screenshot    Save the VM screen as PNG through QEMU (black with GL=1)
   stop          Power off the VM through SSH
   kill          Cut the VM's power
   reset         Throw away the working copy and start again from the fresh install
@@ -418,7 +506,7 @@ EOF
 [[ ${1:-} == --source-only ]] && { return 0 2>/dev/null || exit 0; }
 
 case ${1:-} in
-  fetch | install | run | unlock | ssh | screenshot | stop | kill | reset | status)
+  fetch | install | run | unlock | ssh | session | push | shot | screenshot | stop | kill | reset | status)
     cmd=$1
     shift
     mkdir -p "$STATE"
