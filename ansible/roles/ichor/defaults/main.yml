@@ -1,0 +1,3 @@
+ichor_repo: https://github.com/GonzMenSeb/dotfiles.git
+ichor_version: main
+ichor_dir: "{{ ansible_env.HOME }}/dotfiles"

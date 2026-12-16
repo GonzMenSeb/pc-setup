@@ -1,0 +1,51 @@
+- name: Git is installed
+  ansible.builtin.dnf:
+    name: git
+    state: present
+  become: true
+
+- name: The dotfiles are cloned at the wanted version
+  ansible.builtin.git:
+    repo: "{{ ichor_repo }}"
+    version: "{{ ichor_version }}"
+    dest: "{{ ichor_dir }}"
+    update: true
+    force: false
+  become: false
+
+- name: An interrupted play cannot leave the sudo drop-in behind
+  ansible.builtin.shell: |
+    systemctl stop ichor-install-sudo-expiry.timer 2>/dev/null || true
+    systemd-run --on-active=2h --unit=ichor-install-sudo-expiry rm -f /etc/sudoers.d/90-ichor-install
+  become: true
+  changed_when: false
+
+- name: Install runs under a sudo drop-in that lasts one play
+  block:
+    - name: The drop-in is placed
+      ansible.builtin.copy:
+        content: "{{ ansible_user_id }} ALL=(ALL) NOPASSWD: ALL\n"
+        dest: /etc/sudoers.d/90-ichor-install
+        mode: "0440"
+        validate: visudo -cf %s
+      become: true
+      changed_when: false
+
+    - name: The dotfiles are installed
+      ansible.builtin.command: "{{ ichor_dir }}/install"
+      become: false
+      register: ichor
+      changed_when: "ichor.stdout is search('ichor: (system|session) changed=[1-9]')"
+      failed_when: ichor.rc != 0
+  always:
+    - name: The drop-in and its expiry are removed
+      ansible.builtin.shell: |
+        rm -f /etc/sudoers.d/90-ichor-install
+        systemctl stop ichor-install-sudo-expiry.timer 2>/dev/null || true
+      become: true
+      changed_when: false
+
+- name: Install's output
+  ansible.builtin.debug:
+    var: ichor.stdout_lines
+  when: ichor is changed
