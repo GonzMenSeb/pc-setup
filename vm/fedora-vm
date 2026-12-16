@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE="$VM_DIR/state"
+
+FEDORA_RELEASE=45
+FEDORA_COMPOSE=1.4
+MIRROR_URL="https://download.fedoraproject.org/pub/fedora/linux/releases/$FEDORA_RELEASE/Everything/x86_64/iso"
+ISO_NAME="Fedora-Everything-netinst-x86_64-$FEDORA_RELEASE-$FEDORA_COMPOSE.iso"
+CHECKSUM_NAME="Fedora-Everything-$FEDORA_RELEASE-$FEDORA_COMPOSE-x86_64-CHECKSUM"
+ISO_URL="$MIRROR_URL/$ISO_NAME"
+ISO="$STATE/iso/$ISO_NAME"
+KEYRING_URL=https://fedoraproject.org/fedora.gpg
+SIGNING_KEY=4F50A6114CD5C6976A7F1179655A4B02F577861E
+
+MEMORY_MB="${MEMORY_MB:-8192}"
+CPUS="${CPUS:-4}"
+DISK_GB="${DISK_GB:-40}"
+SSH_PORT="${SSH_PORT:-2222}"
+INSTALL_TIMEOUT="${INSTALL_TIMEOUT:-2h}"
+GL="${GL:-0}"
+
+GUEST_USER=fedora
+GUEST_PASSWORD=fedora
+GUEST_HOSTNAME=fedora-vm
+TIMEZONE=America/Bogota
+KB_LAYOUT=us
+LOCALE=en_US.UTF-8
+
+BASE_DISK="$STATE/base.qcow2"
+BASE_VARS="$STATE/base-vars.fd"
+WORK_DISK="$STATE/work.qcow2"
+WORK_VARS="$STATE/work-vars.fd"
+BOOT_DIR="$STATE/boot"
+KS_FILE="$STATE/ks.cfg"
+KS_IMG="$STATE/oemdrv.img"
+INSTALL_MARKER=FEDORA_VM_KICKSTART_DONE
+SSH_KEY="$STATE/id_ed25519"
+QMP_SOCK="$STATE/qmp.sock"
+PIDFILE="$STATE/qemu.pid"
+
+log() { printf '\033[1;35m==> %s\033[0m\n' "$*"; }
+die() { printf '\033[1;31mError: %s\033[0m\n' "$*" >&2; exit 1; }
+
+ovmf_paths() {
+  local code vars
+  for pair in /usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
+              /usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd; do
+    code=${pair%%:*} vars=${pair##*:}
+    if [[ -f $code && -f $vars ]]; then
+      OVMF_CODE=$code OVMF_VARS_TEMPLATE=$vars
+      return 0
+    fi
+  done
+  die "OVMF firmware not found (Ubuntu: apt install ovmf, Arch: pacman -S edk2-ovmf)"
+}
+
+vm_running() { [[ -f $PIDFILE ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+qmp() {
+  vm_running || die "VM is not running"
+  local reply
+  reply=$({ printf '{"execute":"qmp_capabilities"}\n'; printf '%s\n' "$@"; sleep 0.5; } |
+    timeout 10 socat -t 2 - "UNIX-CONNECT:$QMP_SOCK") || die "QMP connection failed"
+  if grep -q '"error"' <<<"$reply"; then
+    die "QMP error: $(grep '"error"' <<<"$reply" | head -1)"
+  fi
+}
+
+qcode() {
+  case $1 in
+    [a-z0-9]) echo "$1" ;;
+    ' ') echo spc ;;
+    '-') echo minus ;;
+    '.') echo dot ;;
+    *) return 1 ;;
+  esac
+}
+
+type_text() {
+  local text="$1" ch code i cmds=()
+  for ((i = 0; i < ${#text}; i++)); do
+    ch=${text:i:1}
+    if [[ $ch =~ [A-Z] ]]; then
+      code=${ch,,}
+      cmds+=("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"shift\"},{\"type\":\"qcode\",\"data\":\"$code\"}]}}")
+    else
+      code=$(qcode "$ch") || die "cannot type character: $ch"
+      cmds+=("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"$code\"}]}}")
+    fi
+  done
+  cmds+=('{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}')
+  qmp "${cmds[@]}"
+}
+
+ssh_opts=(-i "$SSH_KEY" -p "$SSH_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=5)
+
+cmd_fetch() {
+  mkdir -p "$STATE/iso"
+  if [[ -f $ISO.verified ]] && [[ $(cat "$ISO.verified") == "$(stat -c '%s %Y' "$ISO" 2>/dev/null)" ]]; then
+    log "$ISO_NAME already downloaded and verified"
+    return 0
+  fi
+  local remote_size
+  remote_size=$(curl -fsSIL "$ISO_URL" | awk 'tolower($1) == "content-length:" { size = $2 } END { printf "%.0f\n", size }')
+  if [[ $(stat -c %s "$ISO" 2>/dev/null || echo 0) != "$remote_size" ]]; then
+    log "Downloading $ISO_NAME"
+    curl -fL --retry 5 --retry-delay 5 -C - -o "$ISO" "$ISO_URL"
+  fi
+  curl -fsSL -o "$STATE/iso/$CHECKSUM_NAME" "$MIRROR_URL/$CHECKSUM_NAME"
+
+  log "Checking GPG signature of $CHECKSUM_NAME (key $SIGNING_KEY)"
+  local gnupg="$STATE/gnupg" valid=0
+  rm -rf "$gnupg"
+  mkdir -p -m 700 "$gnupg"
+  if curl -fsSL -o "$gnupg/fedora.gpg" "$KEYRING_URL" &&
+      GNUPGHOME=$gnupg gpgv --keyring "$gnupg/fedora.gpg" --status-fd 3 --output "$gnupg/checksum" \
+        "$STATE/iso/$CHECKSUM_NAME" 3>"$gnupg/status" 2>/dev/null &&
+      awk -v key="$SIGNING_KEY" '$2 == "VALIDSIG" && ($3 == key || $NF == key) { ok = 1 } END { exit !ok }' "$gnupg/status"; then
+    valid=1
+    grep -F "SHA256 ($ISO_NAME) = " "$gnupg/checksum" >"$ISO.sha256" || valid=0
+  fi
+  rm -rf "$gnupg"
+  ((valid)) || die "GPG signature check failed for $CHECKSUM_NAME"
+
+  log "Checking SHA-256"
+  if ! (cd "$STATE/iso" && sha256sum -c "$ISO_NAME.sha256"); then
+    rm -f "$ISO" "$ISO.verified"
+    die "Checksum mismatch; corrupt ISO removed, run 'fetch' again"
+  fi
+  stat -c '%s %Y' "$ISO" >"$ISO.verified"
+  log "ISO verified"
+}
+
+extract_boot_files() {
+  mkdir -p "$BOOT_DIR"
+  local f
+  for f in vmlinuz initrd.img; do
+    isoinfo -R -i "$ISO" -x "/images/pxeboot/$f" >"$BOOT_DIR/$f"
+    [[ -s $BOOT_DIR/$f ]] || die "could not extract /images/pxeboot/$f from $ISO_NAME"
+  done
+  ISO_LABEL=$(isoinfo -d -i "$ISO" | sed -n 's/^Volume id: //p')
+  [[ -n $ISO_LABEL ]] || die "could not read the volume label of $ISO_NAME"
+}
+
+build_kickstart() {
+  local hash metalink=https://mirrors.fedoraproject.org/metalink
+  hash=$(openssl passwd -6 "$GUEST_PASSWORD")
+
+  cat >"$KS_FILE" <<EOF
+text --non-interactive
+lang $LOCALE
+keyboard --vckeymap=$KB_LAYOUT --xlayouts=$KB_LAYOUT
+timezone $TIMEZONE --utc
+network --bootproto=dhcp --device=link --activate --hostname=$GUEST_HOSTNAME
+url --metalink="$metalink?repo=fedora-$FEDORA_RELEASE&arch=x86_64"
+repo --name=fedora-updates --metalink="$metalink?repo=updates-released-f$FEDORA_RELEASE&arch=x86_64"
+rootpw --lock
+user --name=$GUEST_USER --groups=wheel --iscrypted --password='$hash'
+sshkey --username=$GUEST_USER "$(cat "$SSH_KEY.pub")"
+ignoredisk --only-use=vda
+zerombr
+clearpart --all --initlabel --disklabel=gpt --drives=vda
+autopart --type=btrfs --encrypted --passphrase=$GUEST_PASSWORD --luks-version=luks2
+bootloader --boot-drive=vda
+services --enabled=sshd
+firewall --enabled --ssh
+reboot
+
+%packages
+@^kde-desktop-environment
+@kde-apps
+@kde-media
+@kde-pim
+@firefox
+@libreoffice
+fedora-release-kde-desktop
+plasma-welcome-fedora
+libreoffice-draw
+libreoffice-math
+kde-l10n
+fuse
+mediawriter
+-gnome-disk-utility
+-mariadb-server-utils
+-system-config-language
+-system-config-printer
+-tracker
+-tracker-miners
+-digikam
+-k3b
+-kipi-plugins
+-krusader
+-ktorrent
+-initial-setup
+-gfs2-utils
+-reiserfs-utils
+-qemu-user-static
+%end
+
+%post --erroronfail
+rpmkeys --import /usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-$FEDORA_RELEASE-x86_64
+touch /etc/plasma-setup-done
+systemctl set-default graphical.target
+%end
+
+%post --nochroot
+echo $INSTALL_MARKER >/dev/ttyS0
+%end
+EOF
+
+  truncate -s 0 "$KS_IMG"
+  truncate -s 4M "$KS_IMG"
+  mkfs.vfat -n OEMDRV "$KS_IMG" >/dev/null
+  mcopy -i "$KS_IMG" "$KS_FILE" ::/ks.cfg
+  chmod 600 "$KS_IMG" "$KS_FILE"
+}
+
+qemu_common() {
+  local display=(-device virtio-vga -display gtk)
+  [[ $GL == 1 ]] && display=(-device virtio-vga-gl -display gtk,gl=on)
+  QEMU_ARGS=(
+    -machine q35,accel=kvm -cpu host -smp "$CPUS" -m "$MEMORY_MB"
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+    "${display[@]}"
+    -usb -device usb-tablet
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" -device virtio-net-pci,netdev=net0
+    -qmp "unix:$QMP_SOCK,server=on,wait=off"
+    -pidfile "$PIDFILE"
+  )
+}
+
+cmd_install() {
+  [[ ${1:-} == --force ]] || [[ ! -e $BASE_DISK ]] || die "$BASE_DISK exists; run 'install --force' to wipe it and reinstall"
+  vm_running && die "VM is already running"
+  [[ -f $ISO.verified ]] || die "ISO not verified; run 'fetch' first"
+  ovmf_paths
+
+  [[ -f $SSH_KEY ]] || ssh-keygen -q -t ed25519 -N '' -C fedora-vm -f "$SSH_KEY"
+  extract_boot_files
+  build_kickstart
+
+  local disk="$BASE_DISK.building" vars="$BASE_VARS.building"
+  local events="$STATE/qmp-events.sock" event_log="$STATE/install-events.log" serial_log="$STATE/serial-install.log"
+  rm -f "$BASE_DISK" "$BASE_VARS" "$WORK_DISK" "$WORK_VARS" "$disk" "$vars" "$events" "$event_log" "$serial_log"
+  qemu-img create -q -f qcow2 "$disk" "${DISK_GB}G"
+  cp "$OVMF_VARS_TEMPLATE" "$vars"
+  chmod u+w "$vars"
+
+  qemu_common
+  log "Installing Fedora $FEDORA_RELEASE KDE unattended (packages come from the network); QEMU exits when the installer reboots"
+  timeout "$INSTALL_TIMEOUT" qemu-system-x86_64 -name fedora-vm-install "${QEMU_ARGS[@]}" \
+    -qmp "unix:$events,server=on,wait=off" \
+    -drive "if=pflash,format=raw,file=$vars" \
+    -drive "file=$disk,format=qcow2,if=none,id=drive0" -device virtio-blk-pci,drive=drive0,bootindex=1 \
+    -drive "file=$ISO,media=cdrom,if=none,format=raw,readonly=on,id=cdrom0" -device ide-cd,drive=cdrom0 \
+    -drive "file=$KS_IMG,format=raw,if=none,id=oemdrv" -device usb-storage,drive=oemdrv \
+    -kernel "$BOOT_DIR/vmlinuz" -initrd "$BOOT_DIR/initrd.img" \
+    -append "inst.stage2=hd:LABEL=$ISO_LABEL inst.ks=hd:LABEL=OEMDRV:/ks.cfg" \
+    -device virtio-serial -chardev "file,id=anaconda-log,path=$STATE/anaconda-install.log" \
+    -device virtserialport,chardev=anaconda-log,name=org.fedoraproject.anaconda.log.0 \
+    -serial "file:$serial_log" \
+    -no-reboot &
+  local qemu_pid=$! status=0
+  until [[ -S $events ]]; do
+    kill -0 "$qemu_pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  { printf '{"execute":"qmp_capabilities"}\n'; while kill -0 "$qemu_pid" 2>/dev/null; do sleep 1; done; } |
+    socat - "UNIX-CONNECT:$events" >"$event_log" 2>/dev/null &
+  wait "$qemu_pid" || status=$?
+  wait || true
+
+  ((status != 124)) || die "Install timed out after $INSTALL_TIMEOUT; partial disk left at $disk"
+  if ((status != 0)) || ! grep -q '"reason": *"guest-reset"' "$event_log" || ! grep -q "$INSTALL_MARKER" "$serial_log"; then
+    die "Install did not finish (QEMU exit $status, no completion marker); see $STATE/anaconda-install.log, partial disk left at $disk"
+  fi
+  mv "$disk" "$BASE_DISK"
+  mv "$vars" "$BASE_VARS"
+  chmod a-w "$BASE_DISK" "$BASE_VARS"
+  log "Install finished. Base image: $BASE_DISK (read-only)"
+  cmd_reset
+}
+
+cmd_reset() {
+  vm_running && die "VM is running; stop it first"
+  [[ -f $BASE_DISK ]] || die "No base image; run 'install' first"
+  rm -f "$WORK_DISK" "$WORK_VARS"
+  qemu-img create -q -f qcow2 -b "$BASE_DISK" -F qcow2 "$WORK_DISK"
+  cp "$BASE_VARS" "$WORK_VARS"
+  chmod u+w "$WORK_VARS"
+  log "Working disk reset to the fresh install"
+}
+
+cmd_run() {
+  vm_running && die "VM is already running"
+  [[ -f $WORK_DISK ]] || cmd_reset
+  ovmf_paths
+  qemu_common
+  log "Booting VM (disk passphrase: $GUEST_PASSWORD; or run '$(basename "$0") unlock')"
+  qemu-system-x86_64 -name fedora-vm "${QEMU_ARGS[@]}" \
+    -drive "if=pflash,format=raw,file=$WORK_VARS" \
+    -drive "file=$WORK_DISK,format=qcow2,if=none,id=drive0" -device virtio-blk-pci,drive=drive0,bootindex=1 \
+    -serial "file:$STATE/serial-run.log"
+}
+
+cmd_unlock() { type_text "$GUEST_PASSWORD"; log "Passphrase sent"; }
+
+cmd_ssh() { exec ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "$@"; }
+
+cmd_screenshot() {
+  local out="${1:-$STATE/screenshot.png}" ppm="$STATE/screenshot.ppm"
+  qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$ppm\"}}"
+  convert "$ppm" "$out" && rm -f "$ppm"
+  echo "$out"
+}
+
+cmd_stop() {
+  ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" true || die "VM not reachable over SSH; use 'kill' to cut the power"
+  local status=0
+  ssh "${ssh_opts[@]}" "$GUEST_USER@127.0.0.1" "echo $GUEST_PASSWORD | sudo -S -p '' systemctl poweroff" || status=$?
+  ((status == 0 || status == 255)) || die "Poweroff failed (exit $status); use 'kill' to cut the power"
+  log "Powering off"
+}
+
+cmd_kill() { qmp '{"execute":"quit"}'; log "VM powered off"; }
+
+cmd_status() {
+  vm_running && echo "VM: running (pid $(cat "$PIDFILE"))" || echo "VM: stopped"
+  [[ -f $ISO.verified ]] && echo "ISO: $ISO_NAME verified" || echo "ISO: not verified"
+  [[ -f $BASE_DISK ]] && echo "Base: $(qemu-img info -U --output=json "$BASE_DISK" | jq -r '"\(.["actual-size"] / 1073741824 | floor) GiB used of \(.["virtual-size"] / 1073741824) GiB"')" || echo "Base: none"
+  [[ -f $WORK_DISK ]] && echo "Work: $(du -h "$WORK_DISK" | cut -f1) on top of base" || echo "Work: none"
+}
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") <command>
+
+  fetch         Download and verify the Fedora $FEDORA_RELEASE netinstall ISO
+  install       Install Fedora $FEDORA_RELEASE KDE unattended into a fresh base image (--force to redo)
+  run           Boot the working copy of the installed VM
+  unlock        Type the disk passphrase into the running VM
+  ssh [cmd]     SSH into the VM as $GUEST_USER (127.0.0.1:$SSH_PORT)
+  screenshot    Save the VM screen as PNG
+  stop          Power off the VM through SSH
+  kill          Cut the VM's power
+  reset         Throw away the working copy and start again from the fresh install
+  status        Show VM, ISO and disk state
+EOF
+}
+
+case ${1:-} in
+  fetch | install | run | unlock | ssh | screenshot | stop | kill | reset | status)
+    cmd=$1
+    shift
+    mkdir -p "$STATE"
+    "cmd_$cmd" "$@"
+    ;;
+  *) usage ;;
+esac

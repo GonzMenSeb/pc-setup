@@ -1,35 +1,39 @@
 # pc-setup
 
-My PC setup as code: install [Omarchy](https://omarchy.org) unattended, then configure everything else with Ansible and a dotfiles repo.
+My PC setup as code: install [Fedora KDE Plasma Desktop](https://fedoraproject.org/kde/) unattended, then configure everything else with Ansible and a dotfiles repo.
 
-This repo versions the recipe, not the artifacts. ISOs and disk images never go in git. The stock Omarchy ISO is downloaded and verified (SHA-256 and GPG) by version.
+This repo versions the recipe, not the artifacts. ISOs and disk images never go in git. The Fedora netinstall ISO is downloaded and verified by version: the GPG signature of Fedora's CHECKSUM file against the pinned Fedora 45 key, then the ISO's SHA-256.
 
 ## What exists today
 
-`vm/omarchy-vm` builds a throwaway QEMU/KVM VM and installs stock Omarchy into it with no wizard, using Omarchy's own `cidata` autoinstall mechanism. The VM is the test bench for everything below.
+`vm/fedora-vm` builds a throwaway QEMU/KVM VM and installs Fedora 45 KDE Plasma 6.8 into it with no wizard. It boots the Everything netinstall ISO's kernel with a generated kickstart on an `OEMDRV` drive, and pulls packages from the Fedora mirrors, updates included. The KDE live ISO cannot be kickstarted, so the kickstart installs the package set from the KDE Edition's image definition. The VM is the test bench for everything below.
 
 ```
-vm/omarchy-vm fetch       # download and verify the Omarchy ISO
-vm/omarchy-vm install     # unattended install into a read-only base image
-vm/omarchy-vm run         # boot a disposable working copy
-vm/omarchy-vm unlock      # type the disk passphrase
-vm/omarchy-vm ssh         # SSH in (127.0.0.1:2222, VM-only key)
-vm/omarchy-vm reset       # back to the fresh install
+vm/fedora-vm fetch       # download and verify the Fedora netinstall ISO
+vm/fedora-vm install     # unattended install into a read-only base image
+vm/fedora-vm run         # boot a disposable working copy
+vm/fedora-vm unlock      # type the disk passphrase
+vm/fedora-vm ssh         # SSH in (127.0.0.1:2222, VM-only key)
+vm/fedora-vm reset       # back to the fresh install
 ```
 
-Needs QEMU, OVMF, mtools, socat, jq and ImageMagick. Tested on Ubuntu 22.04 with QEMU 6.2.
+The install gives Fedora's btrfs layout with root and home on LUKS2 (only `/boot` and the EFI partition stay unencrypted), Plasma Login Manager, sshd on, and Plasma Setup's first-boot wizard skipped, since the kickstart creates the user. The installer's log streams to `vm/state/anaconda-install.log`.
 
-The `omarchy` / `omarchy` credentials in the script are throwaway test values for a local-only VM, on purpose. Real machines get their own credentials from a local, git-ignored file.
+By default KWin composites with llvmpipe (software OpenGL). `GL=1 vm/fedora-vm run` gives the guest a virgl GPU instead (OpenGL 4.3 on the host's GPU), which suits blur and other KWin effects; with QEMU 6.2, `screenshot` then captures a black frame.
+
+Needs QEMU, OVMF, isoinfo (genisoimage), mtools, socat, jq and ImageMagick. Tested on Ubuntu 22.04 with QEMU 6.2.
+
+The `fedora` / `fedora` credentials in the script are throwaway test values for a local-only VM, on purpose. Real machines get their own credentials from a local, git-ignored file.
 
 ## Layout
 
 ```
 vm/         test VM (this exists)
-iso/        OS install: unattended-install (cidata) templates and ISO handling
+iso/        OS install: kickstart templates and ISO handling
 ansible/    system-level setup: packages, SSH hardening, firewall, users, dev tools
 ```
 
-The look (themes, icons, bar, wallpaper) lives in a separate repo, [GonzMenSeb/dotfiles](https://github.com/GonzMenSeb/dotfiles), not here. Flow on a new machine: stock Omarchy ISO plus a generated `cidata` drive, then `ansible-playbook` over SSH, which applies the look from that repo.
+The look (themes, icons, bar, wallpaper) lives in a separate repo, [GonzMenSeb/dotfiles](https://github.com/GonzMenSeb/dotfiles), not here. Flow on a new machine: Fedora netinstall ISO plus a generated kickstart (`OEMDRV`) drive, then `ansible-playbook` over SSH, which applies the look from that repo.
 
 ## Secrets
 
