@@ -512,6 +512,26 @@ wait_unpaused() {
   return 1
 }
 
+user_plasmashell() { guest "pgrep -u $GUEST_USER -x plasmashell" >/dev/null; }
+
+sddm_enabled() { [[ $(guest "systemctl is-enabled sddm.service" 2>/dev/null) == enabled ]]; }
+
+cmd_greeter() {
+  vm_running || die "VM is not running"
+  wait_unpaused 300 guest "pgrep -x sddm-greeter-qt6" || die "No SDDM greeter after 300 s of running time"
+  wait_unpaused 3 false || true
+}
+
+cmd_login() {
+  local round
+  cmd_greeter
+  for round in 1 2; do
+    type_text "$GUEST_PASSWORD"
+    wait_unpaused 120 user_plasmashell && return 0
+  done
+  die "No Plasma session after the SDDM greeter"
+}
+
 cmd_session() {
   vm_running || die "VM is not running"
   wait_unpaused 300 guest true || die "No SSH after 300 s of running time"
@@ -519,7 +539,9 @@ cmd_session() {
   guest_root "$(autologin_script)" 2>/dev/null || status=$?
   ((status == 0 || status == 10)) || die "Could not set autologin (exit $status)"
   guest_root "$(test_sudo_script)" 2>/dev/null || die "Could not allow passwordless sudo for $GUEST_USER"
-  if ((status == 10)) && ! guest "pgrep -u $GUEST_USER -x plasmashell" >/dev/null; then
+  if sddm_enabled; then
+    user_plasmashell || cmd_login
+  elif ((status == 10)) && ! user_plasmashell; then
     guest_root "systemd-run --on-active=2 systemctl restart plasmalogin" >/dev/null 2>&1
   fi
   wait_unpaused 300 guest "$GUEST_ENV; [ -n \"\${WAYLAND_DISPLAY:-}\" ] && pgrep -u \$(id -u) -x plasmashell" ||
@@ -616,7 +638,9 @@ Usage: $(basename "$0") <command>
   run           Boot the working copy of the installed VM
   unlock        Type the disk passphrase into the running VM
   ssh [cmd]     SSH into the VM as $GUEST_USER (127.0.0.1:$SSH_PORT)
-  session       Wait for SSH, turn on autologin and wait for the Plasma session
+  session       Wait for SSH, turn on autologin and wait for the Plasma session (logs in through SDDM when it is enabled)
+  greeter       Wait for the SDDM greeter to be up
+  login         Wait for the SDDM greeter, then type the password until the Plasma session starts
   push <dir> [dest]
                 Copy a folder into the guest's home (without .git)
   key down|up|tap QCODE...
@@ -635,7 +659,7 @@ EOF
 [[ ${1:-} == --source-only ]] && { return 0 2>/dev/null || exit 0; }
 
 case ${1:-} in
-  fetch | install | run | unlock | ssh | session | push | key | pointer | shot | screenshot | stop | kill | reset | status)
+  fetch | install | run | unlock | ssh | session | greeter | login | push | key | pointer | shot | screenshot | stop | kill | reset | status)
     cmd=$1
     shift
     mkdir -p "$STATE"
