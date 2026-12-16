@@ -16,6 +16,8 @@ vm/fedora-vm unlock      # wait for the disk passphrase prompt, then type it
 vm/fedora-vm session     # wait for SSH, turn on autologin, wait for the Plasma session
 vm/fedora-vm ssh         # SSH in (127.0.0.1:2222, VM-only key)
 vm/fedora-vm push <dir>  # copy a folder into the guest's home, without .git
+vm/fedora-vm key tap ret # send key events: down, up or tap, one qcode each
+vm/fedora-vm pointer X Y [click]  # put the pointer on workspace pixel X,Y across all monitors, optionally click
 vm/fedora-vm shot [out]  # screenshot from inside the guest (works with GL=1)
 vm/fedora-vm reset       # back to the fresh install
 ```

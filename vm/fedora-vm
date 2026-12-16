@@ -152,6 +152,55 @@ type_text() {
   qmp "${cmds[@]}"
 }
 
+key_event() {
+  printf '{"execute":"input-send-event","arguments":{"events":[{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}]}}' "$1" "$2"
+}
+
+cmd_key() {
+  local action=${1:-} code cmds=()
+  shift || true
+  (($# > 0)) || die "usage: key down|up|tap QCODE..."
+  for code in "$@"; do
+    case $action in
+      down) cmds+=("$(key_event true "$code")") ;;
+      up) cmds+=("$(key_event false "$code")") ;;
+      tap) cmds+=("$(key_event true "$code")" "$(key_event false "$code")") ;;
+      *) die "usage: key down|up|tap QCODE..." ;;
+    esac
+  done
+  qmp "${cmds[@]}"
+}
+
+TABLET_STEPS=32768
+
+tablet_value() { echo $((($1 * TABLET_STEPS + $2 - 1) / $2)); }
+
+output_extent() {
+  guest "$GUEST_ENV; kscreen-doctor -j" | jq -r '
+    [.outputs[] | select(.connected and .enabled)
+      | {x: .pos.x, y: .pos.y, w: (.size.width / .scale | round), h: (.size.height / .scale | round)}] as $o
+    | "\(($o | map(.x + .w) | max) - ($o | map(.x) | min)) \(($o | map(.y + .h) | max) - ($o | map(.y) | min))"'
+}
+
+abs_event() {
+  printf '{"execute":"input-send-event","arguments":{"events":[{"type":"abs","data":{"axis":"%s","value":%s}}]}}' "$1" "$2"
+}
+
+button_event() {
+  printf '{"execute":"input-send-event","arguments":{"events":[{"type":"btn","data":{"down":%s,"button":"left"}}]}}' "$1"
+}
+
+cmd_pointer() {
+  local x=${1:-} y=${2:-} click=${3:-} width height cmds
+  [[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ && ( -z $click || $click == click ) ]] || die "usage: pointer X Y [click]"
+  read -r width height < <(output_extent) || true
+  [[ -n ${width:-} && -n ${height:-} ]] || die "Could not read the outputs"
+  ((x < width && y < height)) || die "($x, $y) is outside the ${width}x$height workspace"
+  cmds=("$(abs_event x "$(tablet_value "$x" "$width")")" "$(abs_event y "$(tablet_value "$y" "$height")")")
+  [[ -z $click ]] || cmds+=("$(button_event true)" "$(button_event false)")
+  qmp "${cmds[@]}"
+}
+
 autologin_script() {
   cat <<EOF
 conf=/etc/plasmalogin.conf
@@ -567,6 +616,10 @@ Usage: $(basename "$0") <command>
   session       Wait for SSH, turn on autologin and wait for the Plasma session
   push <dir> [dest]
                 Copy a folder into the guest's home (without .git)
+  key down|up|tap QCODE...
+                Send key events to the VM (tap = down, then up)
+  pointer X Y [click]
+                Move the VM's pointer to workspace pixel X,Y, optionally click
   shot [out]    Screenshot from inside the guest (works with GL=1)
   screenshot    Save the VM screen as PNG through QEMU (black with GL=1)
   stop          Power off the VM through SSH
@@ -579,7 +632,7 @@ EOF
 [[ ${1:-} == --source-only ]] && { return 0 2>/dev/null || exit 0; }
 
 case ${1:-} in
-  fetch | install | run | unlock | ssh | session | push | shot | screenshot | stop | kill | reset | status)
+  fetch | install | run | unlock | ssh | session | push | key | pointer | shot | screenshot | stop | kill | reset | status)
     cmd=$1
     shift
     mkdir -p "$STATE"
