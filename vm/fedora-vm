@@ -445,7 +445,7 @@ cmd_run() {
   log "Booting VM (disk passphrase: $GUEST_PASSWORD; or run '$(basename "$0") unlock')"
   rm -f "$PIDFILE"
   : >"$STATE/guard.log"
-  qemu-system-x86_64 -name fedora-vm "${QEMU_ARGS[@]}" \
+  GDK_BACKEND=x11 qemu-system-x86_64 -name fedora-vm "${QEMU_ARGS[@]}" \
     -drive "if=pflash,format=raw,file=$WORK_VARS" \
     -drive "file=$WORK_DISK,format=qcow2,if=none,id=drive0" -device virtio-blk-pci,drive=drive0,bootindex=1 \
     -serial "file:$STATE/serial-run.log" &
